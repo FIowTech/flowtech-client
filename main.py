@@ -15,7 +15,12 @@ from datetime import datetime
 from dotenv import load_dotenv
 from getmac import get_mac_address
 from mysql.connector import Error, errorcode
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    NoCredentialsError,
+    PartialCredentialsError,
+)
 from apscheduler.schedulers.blocking import BlockingScheduler
 
 # === VARIÁVEIS DE AMBIENTE E CONSTANTES GLOBAIS === #
@@ -23,7 +28,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 # Carrega as variáveis de ambiente presentes em .env
 load_dotenv()
 
-INTERVALO_COLETA = 2                                   # intervalo entre as coletas, em segundos
+INTERVALO_COLETA = 30                                   # intervalo entre as coletas, em segundos
 CAPTURAS_POR_CICLO = 20                                 # qtd. de capturas por ciclo
 DURACAO_CICLO = INTERVALO_COLETA * CAPTURAS_POR_CICLO   # duração de 1 ciclo, em segundos
 
@@ -84,6 +89,9 @@ def main():
         gerar_log("erro", "Variável BUCKET_NAME não definida no .env")
         return
 
+    if not credenciais_aws_validas():
+        return
+
     # Identifica o usuário durante o primeiro Login
     # se autenticar com sucesso, prossegue a execução do cliente
     # se não, gera um log e encerra o programa.
@@ -130,6 +138,21 @@ def mensagem_erro(err):
         errorcode.CR_SERVER_LOST):
         return "Não foi possível conectar ao servidor MySQL (host/porta/rede)."
     return f"Erro inesperado no banco ({err.errno}): {err.msg}"
+
+def credenciais_aws_validas():
+    try:
+        boto3.client("sts").get_caller_identity()
+        return True
+    except (NoCredentialsError, PartialCredentialsError):
+        gerar_log("erro", "Credenciais AWS ausentes ou incompletas. Encerrando programa.")
+        return False
+    except ClientError as err:
+        codigo = err.response.get("Error", {}).get("Code", "Unknown")
+        gerar_log("erro", f"Credenciais AWS inválidas/expiradas ({codigo}). Encerrando programa.")
+        return False
+    except BotoCoreError as err:
+        gerar_log("erro", f"Falha ao validar credenciais AWS: {err}. Encerrando programa.")
+        return False
 
 # Responsável por gerar os logs que o cliente joga, salvá-los internamente,
 # adicioná-los ao LOG_BUFFER e, se exigido, printar o log no terminal.
