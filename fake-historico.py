@@ -112,17 +112,8 @@ def criar_registro_log(dt: datetime, mac: str, severidade: str, msg: str) -> str
     return json.dumps(registro, ensure_ascii=False)
 
 
-def calcular_estado_anomalia(perfil: str, progresso_mes: float, dt: datetime, rng: random.Random) -> dict:
-    """
-    Define o estado de cada componente no ciclo: "normal", "alerta" (70% a 100% do limite)
-    ou "critico" (ultrapassa o limite cadastrado no banco).
-    Alertas (70%) já são tratados como eventos raros/eventuais, especialmente nas máquinas estáveis.
-    """
-    hora = dt.hour
-    eh_pico_horario = (11 <= hora <= 14) or (17 <= hora <= 20)
-    eh_fim_de_semana = dt.weekday() >= 5
-
-    estados = {
+def estado_normal_padrao() -> dict:
+    return {
         "cpu": "normal",
         "freq": "normal",
         "ram": "normal",
@@ -130,31 +121,81 @@ def calcular_estado_anomalia(perfil: str, progresso_mes: float, dt: datetime, rn
         "down": "normal",
         "up": "normal",
         "lat": "normal",
+        "intensidade": 0.0,
     }
 
+
+def atualizar_maquina_incidentes(
+    maquina_estado: dict,
+    perfil: str,
+    progresso_mes: float,
+    dt: datetime,
+    rng: random.Random,
+) -> dict:
+    """
+    Controla incidentes na escala de HORAS (10 ciclos = 1 hora), garantindo blocos
+    bem visíveis nos gráficos de 30 dias, sempre com início, fim e recuperação.
+    """
+    # 1. Se já existe um incidente em andamento, consome 1 ciclo de duração
+    if maquina_estado["ciclos_restantes"] > 0:
+        maquina_estado["ciclos_restantes"] -= 1
+        if maquina_estado["ciclos_restantes"] == 0:
+            maquina_estado["estados_ativos"] = estado_normal_padrao()
+        return maquina_estado["estados_ativos"]
+
+    # 2. Se está em cooldown (recuperação obrigatória), apenas decrementa
+    if maquina_estado["cooldown_restante"] > 0:
+        maquina_estado["cooldown_restante"] -= 1
+        return estado_normal_padrao()
+
+    # 3. Período saudável garantido no início do mês (~36h a 48h limpas no Dia 1)
+    if perfil in ("estavel", "escada_degradacao", "picos_moderados") and progresso_mes < 0.06:
+        return estado_normal_padrao()
+    if perfil in ("critico_crescente", "picos_severos") and progresso_mes < 0.03:
+        return estado_normal_padrao()
+
+    hora = dt.hour
+    eh_pico_horario = (11 <= hora <= 14) or (17 <= hora <= 20)
+    eh_fim_de_semana = dt.weekday() >= 5
+
+    novo_estado = estado_normal_padrao()
+    disparou = False
+    duracao_ciclos = 10      # 10 ciclos = 1 hora
+    cooldown_ciclos = 100    # 100 ciclos = 10 horas
     intensidade = 0.0
 
     def aplicar_componentes(lista_comps: list, prob_critico: float):
         for comp in lista_comps:
-            estados[comp] = "critico" if rng.random() < prob_critico else "alerta"
+            novo_estado[comp] = "critico" if rng.random() < prob_critico else "alerta"
 
     if perfil == "estavel":
-        # Muito rara ocorrência de alertas (apenas ~1.5% nos horários de pico de dias úteis; ~0.1% fora)
-        prob = 0.015 if (eh_pico_horario and not eh_fim_de_semana) else 0.001
+        # Ocorre poucas vezes no mês (horário de pico), dura de 30min a 1h30 (5 a 15 ciclos)
+        prob = 0.006 if (eh_pico_horario and not eh_fim_de_semana) else 0.0003
         if rng.random() < prob:
+            disparou = True
+            duracao_ciclos = rng.randint(5, 15)        # 30min a 1h30
+            cooldown_ciclos = rng.randint(240, 480)    # 24h a 48h totalmente saudável
             intensidade = rng.uniform(0.15, 0.35)
             escolha = rng.choice(["cpu", "ram", "lat", "down", "cpu+freq"])
-            # Quase sempre fica na faixa de ALERTA (70%-90%); crítico é raríssimo (5%)
             aplicar_componentes(escolha.split("+"), prob_critico=0.05)
 
     elif perfil == "critico_crescente":
-        # Começa com alertas eventuais (~12%) e escala progressivamente até ficar frequente e crítico (~65%)
-        prob = 0.12 + (0.53 * progresso_mes)
+        # Incidentes que começam durando ~1h30 e chegam a durar 6h-12h no fim do mês,
+        # mas sempre com janelas de recuperação entre eles
+        prob = 0.015 + (0.06 * progresso_mes)
         if eh_pico_horario:
-            prob = min(0.85, prob + 0.08)
+            prob += 0.015
 
         if rng.random() < prob:
+            disparou = True
+            min_ciclos = 15 + int(progresso_mes * 45)      # de 1h30 (15) até 6h (60)
+            max_ciclos = 30 + int(progresso_mes * 90)      # de 3h00 (30) até 12h (120)
+            duracao_ciclos = rng.randint(min_ciclos, max_ciclos)
+
+            cooldown_min = max(40, int(180 * (1.0 - progresso_mes * 0.75)))  # mínimo 4h de recuperação
+            cooldown_ciclos = rng.randint(cooldown_min, cooldown_min + 60)
             intensidade = min(1.0, 0.30 + (0.70 * progresso_mes))
+
             combos = [
                 ["cpu", "freq"],
                 ["ram", "swap"],
@@ -164,14 +205,17 @@ def calcular_estado_anomalia(perfil: str, progresso_mes: float, dt: datetime, rn
                 ["cpu", "freq", "ram", "swap", "lat"],
             ]
             idx_max = min(len(combos), 2 + int(progresso_mes * 4.5))
-            prob_critico = 0.20 + (0.65 * progresso_mes)
+            prob_critico = 0.25 + (0.65 * progresso_mes)
             aplicar_componentes(rng.choice(combos[:idx_max]), prob_critico=prob_critico)
 
     elif perfil == "picos_severos":
-        # Operação limpa na maior parte do tempo, mas sofre explosões pontuais e severas
-        onda = math.sin(dt.timestamp() / 5400.0 + 1.3)
-        em_surto = (onda > 0.91) or (eh_pico_horario and rng.random() < 0.025)
-        if em_surto:
+        # Surtos intensos e bem visíveis de 2h a 5h (20 a 50 ciclos), seguidos de 18h a 36h normais
+        onda = math.sin(dt.timestamp() / 14400.0 + 1.3)
+        prob = 0.025 if onda > 0.85 else 0.002
+        if rng.random() < prob:
+            disparou = True
+            duracao_ciclos = rng.randint(20, 50)       # 2h a 5h de pico severo
+            cooldown_ciclos = rng.randint(180, 360)    # 18h a 36h normal
             intensidade = rng.uniform(0.75, 1.0)
             combos_pico = [
                 ["cpu", "freq", "ram"],
@@ -179,17 +223,23 @@ def calcular_estado_anomalia(perfil: str, progresso_mes: float, dt: datetime, rn
                 ["cpu", "freq", "down", "lat"],
                 ["ram", "swap", "cpu"],
             ]
-            aplicar_componentes(rng.choice(combos_pico), prob_critico=0.75)
+            aplicar_componentes(rng.choice(combos_pico), prob_critico=0.80)
 
     elif perfil == "escada_degradacao":
-        # Degraus semanais claros:
-        # Sem 1: quase sem alertas (~1%) | Sem 2: eventuais (~6%) | Sem 3: frequentes (~18%) | Sem 4: críticos (~45%)
+        # Degraus semanais bem marcados em duração e frequência:
+        # Sem 1: 1h | Sem 2: 2h | Sem 3: 4h | Sem 4: 6h a 8h
         degrau = min(3, int(progresso_mes * 4))
-        probs_degrau = [0.01, 0.06, 0.18, 0.45]
-        probs_critico_degrau = [0.05, 0.20, 0.50, 0.80]
+        probs_degrau = [0.003, 0.010, 0.025, 0.050]
+        duracoes_degrau = [(8, 12), (15, 25), (30, 50), (60, 80)]
+        cooldowns_degrau = [(300, 420), (180, 260), (90, 150), (50, 90)]
+        probs_critico_degrau = [0.05, 0.25, 0.55, 0.85]
 
         if rng.random() < probs_degrau[degrau]:
+            disparou = True
+            duracao_ciclos = rng.randint(*duracoes_degrau[degrau])
+            cooldown_ciclos = rng.randint(*cooldowns_degrau[degrau])
             intensidade = 0.25 + (degrau * 0.25)
+
             if degrau == 0:
                 aplicar_componentes([rng.choice(["cpu", "lat"])], probs_critico_degrau[degrau])
             elif degrau == 1:
@@ -200,14 +250,23 @@ def calcular_estado_anomalia(perfil: str, progresso_mes: float, dt: datetime, rn
                 aplicar_componentes(rng.choice([["cpu", "freq", "ram", "swap"], ["cpu", "ram", "down", "lat"]]), probs_critico_degrau[degrau])
 
     elif perfil == "picos_moderados":
-        # Picos esporádicos (ex: congestionamento pontual em dias úteis)
-        onda = math.cos(dt.timestamp() / 7200.0)
-        if (onda > 0.92 and not eh_fim_de_semana) or (eh_pico_horario and rng.random() < 0.02):
+        # Incidentes de 1h30 a 3h em dias úteis, espaçados por 18h a 36h
+        prob = 0.010 if (eh_pico_horario and not eh_fim_de_semana) else 0.001
+        if rng.random() < prob:
+            disparou = True
+            duracao_ciclos = rng.randint(15, 30)       # 1h30 a 3h
+            cooldown_ciclos = rng.randint(180, 360)    # 18h a 36h saudável
             intensidade = rng.uniform(0.45, 0.70)
             aplicar_componentes(rng.choice([["down", "lat"], ["cpu", "freq"], ["ram", "swap"], ["up", "lat"]]), prob_critico=0.35)
 
-    estados["intensidade"] = intensidade
-    return estados
+    if disparou:
+        novo_estado["intensidade"] = intensidade
+        maquina_estado["estados_ativos"] = novo_estado
+        maquina_estado["ciclos_restantes"] = duracao_ciclos - 1
+        maquina_estado["cooldown_restante"] = cooldown_ciclos
+        return novo_estado
+
+    return estado_normal_padrao()
 
 
 def gerar_linha_captura(
@@ -228,13 +287,12 @@ def gerar_linha_captura(
     elif estados["cpu"] == "alerta":
         cpu_uso = rng.uniform(64.0, 88.5)
     else:
-        # Zona normal confortável bem abaixo dos 63% para não disparar falso alerta
         base_cpu = 18.0 * hora_fator
         if maquina["perfil"] == "escada_degradacao":
-            base_cpu += progresso_mes * 22.0
+            base_cpu += progresso_mes * 20.0
         elif maquina["perfil"] == "critico_crescente":
-            base_cpu += progresso_mes * 24.0
-        cpu_uso = min(56.0, max(5.0, rng.gauss(base_cpu, 4.5)))
+            base_cpu += progresso_mes * 22.0
+        cpu_uso = min(55.0, max(5.0, rng.gauss(base_cpu, 4.5)))
 
     qtd_logica = HW_SPEC["cpu_logica"]
     nucleos = [
@@ -261,8 +319,8 @@ def gerar_linha_captura(
     else:
         base_ram = 32.0 * hora_fator
         if maquina["perfil"] in ("escada_degradacao", "critico_crescente"):
-            base_ram += progresso_mes * 18.0
-        ram_pct = round(min(57.0, max(18.0, rng.gauss(base_ram, 3.5))), 1)
+            base_ram += progresso_mes * 16.0
+        ram_pct = round(min(56.0, max(18.0, rng.gauss(base_ram, 3.5))), 1)
 
     ram_uso = int(HW_SPEC["ram_total"] * (ram_pct / 100.0))
 
@@ -300,7 +358,6 @@ def gerar_linha_captura(
     latencia_ms = None
 
     if incluir_speedtest:
-        # Limite min = 4.5 Mbps (4_500_000 bps) | Alerta: 4.5 a 6.43 Mbps | Crítico: < 4.5 Mbps
         if estados["down"] == "critico":
             download_bps = round(rng.uniform(800_000, 4_400_000), 2)
         elif estados["down"] == "alerta":
@@ -315,7 +372,6 @@ def gerar_linha_captura(
         else:
             upload_bps = round(rng.uniform(14_000_000, 45_000_000), 2)
 
-        # Limite max latência = 200 ms | Alerta: 140 a 200 ms | Crítico: > 200 ms
         if estados["lat"] == "critico":
             latencia_ms = round(rng.uniform(205.0, 450.0 + 400.0 * sev), 2)
         elif estados["lat"] == "alerta":
@@ -402,6 +458,12 @@ def gerar_e_enviar_historico():
             "drop_in": 0,
         }
 
+        maquina_estado = {
+            "ciclos_restantes": 0,
+            "cooldown_restante": 0,
+            "estados_ativos": estado_normal_padrao(),
+        }
+
         print(f"--- Processando {maquina['apelido']} ({maquina['mac']}) | Perfil: {maquina['perfil']} ---")
 
         for ciclo_idx in range(total_ciclos_por_maquina):
@@ -413,11 +475,17 @@ def gerar_e_enviar_historico():
             chave_csv = f"{PREFIXO_METRICAS}/{particao}/{mac_limpo}_{fim_ciclo:%H%M}_captura.csv"
             chave_log = f"{PREFIXO_LOGS}/{particao}/{mac_limpo}_{fim_ciclo:%H%M}_log.jsonl"
 
+            estados = atualizar_maquina_incidentes(
+                maquina_estado=maquina_estado,
+                perfil=maquina["perfil"],
+                progresso_mes=progresso_mes,
+                dt=fim_ciclo,
+                rng=rng,
+            )
+
             if chave_csv in enviados_anteriores:
                 contador_pulados += 1
                 continue
-
-            estados = calcular_estado_anomalia(maquina["perfil"], progresso_mes, fim_ciclo, rng)
 
             buffer_csv = io.StringIO()
             writer = None
